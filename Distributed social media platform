@@ -1,0 +1,199 @@
+// Frontend: React with Context API and Hooks
+import React, { createContext, useContext, useReducer, useEffect } from 'react';
+import axios from 'axios';
+
+// Context for global state
+const SocialMediaContext = createContext();
+
+const initialState = {
+  user: null,
+  posts: [],
+  notifications: [],
+  isLoading: false,
+  error: null
+};
+
+function reducer(state, action) {
+  switch (action.type) {
+    case 'FETCH_POSTS_REQUEST':
+      return { ...state, isLoading: true };
+    case 'FETCH_POSTS_SUCCESS':
+      return { ...state, isLoading: false, posts: action.payload };
+    case 'ADD_POST':
+      return { ...state, posts: [action.payload, ...state.posts] };
+    case 'ADD_NOTIFICATION':
+      return { ...state, notifications: [action.payload, ...state.notifications] };
+    default:
+      return state;
+  }
+}
+
+export function SocialMediaProvider({ children }) {
+  const [state, dispatch] = useReducer(reducer, initialState);
+  
+  // WebSocket connection for real-time updates
+  useEffect(() => {
+    const socket = new WebSocket('ws://localhost:8080/ws');
+    
+    socket.onmessage = (event) => {
+      const message = JSON.parse(event.data);
+      if (message.type === 'NEW_POST') {
+        dispatch({ type: 'ADD_POST', payload: message.data });
+      } else if (message.type === 'NOTIFICATION') {
+        dispatch({ type: 'ADD_NOTIFICATION', payload: message.data });
+      }
+    };
+    
+    return () => socket.close();
+  }, []);
+  
+  const fetchPosts = async () => {
+    dispatch({ type: 'FETCH_POSTS_REQUEST' });
+    try {
+      // Using API Gateway endpoint
+      const response = await axios.get('/api/posts');
+      dispatch({ type: 'FETCH_POSTS_SUCCESS', payload: response.data });
+    } catch (error) {
+      dispatch({ type: 'FETCH_POSTS_FAILURE', payload: error.message });
+    }
+  };
+  
+  const createPost = async (content) => {
+    try {
+      const response = await axios.post('/api/posts', { content });
+      dispatch({ type: 'ADD_POST', payload: response.data });
+      
+      // Send notification through WebSocket
+      const socket = new WebSocket('ws://localhost:8080/ws');
+      socket.send(JSON.stringify({
+        type: 'POST_CREATED',
+        data: response.data
+      }));
+    } catch (error) {
+      console.error('Error creating post:', error);
+    }
+  };
+  
+  return (
+    <SocialMediaContext.Provider value={{ state, fetchPosts, createPost }}>
+      {children}
+    </SocialMediaContext.Provider>
+  );
+}
+
+export const useSocialMedia = () => useContext(SocialMediaContext);
+
+// Backend: Post Service with Spring Cloud
+@RestController
+@RequestMapping("/posts")
+public class PostController {
+    
+    @Autowired
+    private PostService postService;
+    
+    @Autowired
+    private RabbitTemplate rabbitTemplate;
+    
+    @PostMapping
+    public ResponseEntity<PostDTO> createPost(@Valid @RequestBody CreatePostRequest request,
+                                              @AuthenticationPrincipal UserDetails userDetails) {
+        PostDTO post = postService.createPost(request, userDetails.getUsername());
+        
+        // Publish event to message queue
+        PostCreatedEvent event = new PostCreatedEvent(post, userDetails.getUsername());
+        rabbitTemplate.convertAndSend("social-media.exchange", "post.created", event);
+        
+        return ResponseEntity.status(HttpStatus.CREATED).body(post);
+    }
+    
+    @GetMapping
+    public ResponseEntity<Page<PostDTO>> getPosts(
+            @RequestParam(defaultValue = "0") int page,
+            @RequestParam(defaultValue = "20") int size) {
+        Page<PostDTO> posts = postService.getPosts(page, size);
+        return ResponseEntity.ok(posts);
+    }
+}
+
+// Message Consumer for notifications
+@Component
+public class NotificationConsumer {
+    
+    @Autowired
+    private NotificationService notificationService;
+    
+    @RabbitListener(queues = "notification.queue")
+    public void handlePostCreatedEvent(PostCreatedEvent event) {
+        // Create notifications for followers
+        List<User> followers = userService.getFollowers(event.getAuthorId());
+        
+        followers.forEach(follower -> {
+            Notification notification = new Notification();
+            notification.setUserId(follower.getId());
+            notification.setMessage(event.getAuthorName() + " created a new post");
+            notification.setType("NEW_POST");
+            notification.setCreatedAt(LocalDateTime.now());
+            
+            notificationService.saveNotification(notification);
+            
+            // Send real-time notification via WebSocket
+            webSocketService.sendNotification(follower.getId(), notification);
+        });
+    }
+}
+
+// Docker Compose for full stack
+docker-compose.yml:
+version: '3.8'
+services:
+  api-gateway:
+    build: ./api-gateway
+    ports:
+      - "8080:8080"
+    depends_on:
+      - service-discovery
+      - user-service
+      - post-service
+  
+  service-discovery:
+    build: ./service-discovery
+    ports:
+      - "8761:8761"
+  
+  user-service:
+    build: ./user-service
+    environment:
+      - SPRING_PROFILES_ACTIVE=docker
+    depends_on:
+      - postgres-db
+      - rabbitmq
+  
+  post-service:
+    build: ./post-service
+    environment:
+      - SPRING_PROFILES_ACTIVE=docker
+    depends_on:
+      - postgres-db
+      - rabbitmq
+  
+  frontend:
+    build: ./frontend
+    ports:
+      - "3000:3000"
+    depends_on:
+      - api-gateway
+  
+  postgres-db:
+    image: postgres:14
+    environment:
+      POSTGRES_DB: socialmedia
+      POSTGRES_USER: admin
+      POSTGRES_PASSWORD: password
+    ports:
+      - "5432:5432"
+  
+  rabbitmq:
+    image: rabbitmq:3-management
+    ports:
+      - "5672:5672"
+      - "15672:15672"
